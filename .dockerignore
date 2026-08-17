@@ -1,0 +1,9 @@
+.git
+.github
+node_modules
+dist
+ci
+Dockerfile
+.dockerignore
+README.md
+npm-debug.log*
