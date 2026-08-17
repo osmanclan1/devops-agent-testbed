@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Least privilege: read the repo, write packages (GHCR) — nothing else.
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  TRIVY_VERSION: v0.74.0
+
+jobs:
+  # Single job on purpose: every step below is a gate for the next one, and the
+  # image that gets scanned must be the exact image that gets pushed. Splitting
+  # into parallel jobs would either break that chain or require pushing an
+  # unscanned image to a registry to hand it between jobs.
+  build-scan-publish:
+    runs-on: ubuntu-latest
+    steps:
+      # Actions are pinned to commit SHAs, not tags: a tag can be repointed by
+      # its owner without this file changing, a SHA cannot.
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '22'
+          cache: npm
+
+      # npm ci, not npm install: installs exactly the lockfile.
+      - name: Install dependencies
+        run: npm ci
+
+      # Gating: `npm run lint` (oxlint) is clean on this repo today — 0 errors,
+      # 0 warnings — so there is no pre-existing lint debt to carve out with
+      # continue-on-error. Keep it a hard gate so new findings can't land.
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      # `npm run build` exiting 0 does not prove the artifact exists, so check
+      # the entrypoint is present and non-empty and that hashed assets emitted.
+      - name: Verify build artifact
+        run: |
+          test -s dist/index.html
+          test -d dist/assets
+          test -n "$(find dist/assets -name '*.js' -size +1k -print -quit)"
+          echo "dist/ contents:"
+          ls -la dist dist/assets
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: dist-${{ github.sha }}
+          path: dist
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Build Docker image
+        run: docker build -t "$IMAGE:ci" .
+
+      # Runs the image and asserts on real HTTP responses: root, a deep link
+      # (SPA fallback), the hashed bundle, and a missing-asset 404.
+      - name: Smoke test image
+        run: bash ci/smoke-test.sh "$IMAGE:ci"
+
+      # Security gate, before the image is pushed anywhere. A scan that runs
+      # after publish is a report, not a gate.
+      # --ignore-unfixed: a CRITICAL with no upstream fix available cannot be
+      # acted on here and would fail every run until upstream ships a patch.
+      - name: Security scan (Trivy, gate on CRITICAL)
+        run: |
+          curl -sfL "https://raw.githubusercontent.com/aquasecurity/trivy/${TRIVY_VERSION}/contrib/install.sh" \
+            | sh -s -- -b /usr/local/bin "${TRIVY_VERSION}"
+          trivy --version
+          trivy image --severity CRITICAL --exit-code 1 --ignore-unfixed "$IMAGE:ci"
+
+      # Push only from main. Pull requests run everything above (build, artifact
+      # verification, smoke test, Trivy gate) and simply never reach this step,
+      # so no separate PR-only job is needed.
+      # GITHUB_TOKEN + `packages: write` is enough to push to this repo's GHCR
+      # namespace — no hand-created registry secret to manage or rotate.
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Tag and push image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker tag "$IMAGE:ci" "$IMAGE:${{ github.sha }}"
+          docker tag "$IMAGE:ci" "$IMAGE:latest"
+          docker push "$IMAGE:${{ github.sha }}"
+          docker push "$IMAGE:latest"
+          echo "published $IMAGE:${{ github.sha }} and $IMAGE:latest"
